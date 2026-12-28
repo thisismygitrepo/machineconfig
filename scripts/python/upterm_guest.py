@@ -3,32 +3,42 @@
 # requires-python = ">=3.13"
 # dependencies = [
 #   "pillow",
-#   "rich",
 #   "typer",
 #   "zxing-cpp",
 # ]
 # ///
 
+import base64
+from collections.abc import Iterable
 from dataclasses import dataclass
 import hashlib
 import io
+import json
 from pathlib import Path
 import platform
+import re
 import shlex
 import shutil
+import signal
 import subprocess
+import sys
 import tarfile
 import tempfile
 import threading
+from types import FrameType
 from typing import Annotated, Final, Literal, NoReturn, TypeAlias
 from urllib.request import urlopen
 
 from PIL import Image
-from rich.console import Console
 import typer
 import zxingcpp  # pyright: ignore[reportMissingImports]
 
 RelayName: TypeAlias = Literal["s1", "gcp"]
+
+SCRIPTS_GITHUB_USER: Final[str] = "thisismygitrepo"
+PUBLIC_KEY_PATTERN: Final[re.Pattern[str]] = re.compile(r"\b(?:ssh-|ecdsa-|sk-)[A-Za-z0-9@.-]+ [A-Za-z0-9+/]{40,}={0,2}")
+STORY_RELAY_PATTERN: Final[re.Pattern[str]] = re.compile(r"\s(?:-r|--relay) (s1|gcp)\b")
+GUEST_STATE_DIR: Final[Path] = Path.home().joinpath(".local", "state", "upterm-guest")
 
 UPTERM_VERSION: Final[str] = "v0.41.1"
 RELEASE_BASE_URL: Final[str] = f"https://github.com/owenthereal/upterm/releases/download/{UPTERM_VERSION}"
@@ -41,6 +51,7 @@ S1_NODE_B64: Final[str] = "MTI3LjAuMC4xOjEyMTQx"
 S1_SSH_PORT: Final[int] = 12141
 
 GCP_SSH_ALIAS: Final[str] = "gcp"
+GCP_AUTHORIZED_HOSTS: Final[str] = "/etc/uptermd/authorized_hosts"
 GCP_PUBLIC_HOST: Final[str] = "35.212.207.42"
 GCP_SSH_PORT: Final[int] = 2222
 GCP_NODE_B64: Final[str] = "Wzo6XToyMjIy"
@@ -58,6 +69,12 @@ ASSET_SHA256: Final[dict[tuple[str, str], tuple[str, str]]] = {
 
 
 @dataclass(frozen=True, slots=True)
+class HostInvite:
+    public_key: str
+    relay: RelayName
+
+
+@dataclass(frozen=True, slots=True)
 class BoundSession:
     session_id: str
     ssh_user: str
@@ -70,10 +87,9 @@ app = typer.Typer(
     add_completion=False,
     no_args_is_help=True,
     pretty_exceptions_show_locals=False,
-    help="Guest & relay helper: decode host QR public keys, authorize on s1/gcp, capture session ID, and connect.",
+    help="Reach a terminal shared with upterm_host.py. Agents: `open` it, use the ssh commands it prints, then `close` it.",
     context_settings={"help_option_names": ["-h", "--help"]},
 )
-console = Console()
 
 
 def abort(message: str, code: int) -> NoReturn:
@@ -85,7 +101,7 @@ def run_checked(cmd: list[str]) -> str:
     result = subprocess.run(cmd, check=False, capture_output=True, text=True)
     if result.returncode != 0:
         detail = result.stderr.strip() or result.stdout.strip() or f"exit {result.returncode}"
-        abort(f"Command failed ({' '.join(cmd)}): {detail}", result.returncode)
+        abort(f"{cmd[0]} failed: {detail}", result.returncode)
     return result.stdout
 
 
@@ -101,15 +117,33 @@ def decode_qr_image(image_path: Path) -> str:
     abort(f"No QR code found in {image_path}", 1)
 
 
-def resolve_public_key_input(key_or_image: str) -> str:
-    stripped = key_or_image.strip()
-    candidate = Path(stripped).expanduser()
-    raw_text = decode_qr_image(image_path=candidate) if candidate.is_file() else stripped
-    first_line = raw_text.splitlines()[0].strip()
-    parts = first_line.split()
-    if len(parts) < 2 or not parts[0].startswith(("ssh-", "ecdsa-", "sk-")):
-        abort(f"Input is not a valid SSH public key: {first_line!r}", 1)
-    return first_line
+def read_invite(story_or_image: str, relay: RelayName | None) -> HostInvite:
+    story = story_or_image if PUBLIC_KEY_PATTERN.search(story_or_image) else decode_qr_image(image_path=Path(story_or_image).expanduser())
+    key_match = PUBLIC_KEY_PATTERN.search(story)
+    if key_match is None:
+        abort(f"No SSH public key in: {story!r}", 1)
+    if relay is not None:
+        return HostInvite(public_key=key_match.group(), relay=relay)
+    relay_match = STORY_RELAY_PATTERN.search(story)
+    return HostInvite(public_key=key_match.group(), relay="gcp" if relay_match is not None and relay_match.group(1) == "gcp" else "s1")
+
+
+def key_fingerprint(public_key: str) -> str:
+    digest = hashlib.sha256(base64.b64decode(public_key.split()[1])).digest()
+    return f"SHA256:{base64.b64encode(digest).decode('ascii').rstrip('=')}"
+
+
+def exit_on_signal(signal_number: int, _frame: FrameType | None) -> NoReturn:
+    raise SystemExit(128 + signal_number)
+
+
+def require_relay_access(relay: RelayName) -> None:
+    if relay == "s1" and not S1_RELAY_HOST_PUBKEY.is_file():
+        abort("The s1 relay runs on s1, not on this machine. Run the same command there, for example through `ssh s1`.", 1)
+
+
+def guest_command(*args: str) -> str:
+    return shlex.join(["devops", "scripts", "run", "-g", SCRIPTS_GITHUB_USER, "upterm_guest", *args])
 
 
 def s1_local_known_host_line() -> str:
@@ -117,82 +151,68 @@ def s1_local_known_host_line() -> str:
     return f"[127.0.0.1]:{S1_SSH_PORT} {parts[0]} {parts[1]}"
 
 
-def authorize_on_relay(relay: RelayName, pubkey: str) -> None:
+def owner_public_key() -> str:
+    return S1_OWNER_PUBKEY.read_text(encoding="utf-8").strip()
+
+
+def rewrite_authorized_hosts(relay: RelayName, wanted: list[str], dropped: list[str] | None) -> list[str]:
     match relay:
         case "s1":
-            existing = S1_AUTHORIZED_HOSTS.read_text(encoding="utf-8").splitlines() if S1_AUTHORIZED_HOSTS.is_file() else []
-            if pubkey not in existing:
-                S1_AUTHORIZED_HOSTS.write_text("\n".join([*existing, pubkey]) + "\n", encoding="utf-8")
-            run_checked(["systemctl", "--user", "restart", "uptermd.service"])
-            run_checked(["systemctl", "--user", "start", "cf-tunnel@upterm.service"])
+            shell, sudo, systemctl, hosts_file = ["sh", "-c"], "", "systemctl --user", str(S1_AUTHORIZED_HOSTS)
         case "gcp":
-            quoted = shlex.quote(pubkey)
-            remote_script = (
-                f"grep -qxF {quoted} /etc/uptermd/authorized_hosts || "
-                f"printf '%s\\n' {quoted} | sudo tee -a /etc/uptermd/authorized_hosts >/dev/null; "
-                "sudo systemctl restart uptermd.service"
-            )
-            run_checked(["ssh", "-o", "BatchMode=yes", GCP_SSH_ALIAS, remote_script])
+            shell, sudo, systemctl, hosts_file = ["ssh", "-o", "BatchMode=yes", GCP_SSH_ALIAS], "sudo ", "sudo systemctl", GCP_AUTHORIZED_HOSTS
+    if dropped is None:
+        others = "true"
+    else:
+        others = f"{sudo}grep -vF {' '.join(f'-e {shlex.quote(key)}' for key in dropped)} {shlex.quote(hosts_file)} || true"
+    script = f"""set -e
+others=$({others})
+printf '%s\\n' {shlex.join(wanted)} "$others" | grep . | {sudo}tee {shlex.quote(hosts_file)}
+{systemctl} reset-failed uptermd.service
+{systemctl} restart uptermd.service"""
+    return run_checked([*shell, script]).splitlines()
 
 
-def revoke_on_relay(relay: RelayName) -> None:
-    owner_key = S1_OWNER_PUBKEY.read_text(encoding="utf-8").strip()
-    match relay:
+def authorize_on_relay(invite: HostInvite) -> None:
+    rewrite_authorized_hosts(relay=invite.relay, wanted=[invite.public_key], dropped=[invite.public_key])
+    if invite.relay == "s1":
+        run_checked(["systemctl", "--user", "start", "cf-tunnel@upterm.service"])
+
+
+def revoke_on_relay(relay: RelayName, public_key: str | None) -> None:
+    owner_key = owner_public_key()
+    accepted = rewrite_authorized_hosts(relay=relay, wanted=[owner_key], dropped=None if public_key is None else [public_key, owner_key])
+    if relay == "s1" and accepted == [owner_key]:
+        run_checked(["systemctl", "--user", "stop", "cf-tunnel@upterm.service"])
+
+
+def find_bound_session_id(log_lines: Iterable[str], fingerprint: str) -> str | None:
+    last_granted = ""
+    for line in log_lines:
+        if '"access granted"' not in line and '"attempt to bind"' not in line:
+            continue
+        record: dict[str, object] = json.loads(line)
+        if record["msg"] == "access granted":
+            last_granted = str(record["fingerprint"])
+        elif last_granted == fingerprint:
+            return str(record["tunnel-host"])
+    return None
+
+
+def wait_for_bound_session(invite: HostInvite, timeout_seconds: int) -> BoundSession:
+    follow = "journalctl {scope} _SYSTEMD_INVOCATION_ID=$(systemctl {scope} show -p InvocationID --value uptermd.service) --no-tail -f -o cat"
+    match invite.relay:
         case "s1":
-            S1_AUTHORIZED_HOSTS.write_text(f"{owner_key}\n", encoding="utf-8")
-            run_checked(["systemctl", "--user", "restart", "uptermd.service"])
-            run_checked(["systemctl", "--user", "stop", "cf-tunnel@upterm.service"])
+            cmd = ["sh", "-c", f"exec {follow.format(scope='--user')}"]
         case "gcp":
-            quoted = shlex.quote(owner_key)
-            remote_script = (
-                f"printf '%s\\n' {quoted} | sudo tee /etc/uptermd/authorized_hosts >/dev/null && "
-                "sudo systemctl restart uptermd.service"
-            )
-            run_checked(["ssh", "-o", "BatchMode=yes", GCP_SSH_ALIAS, remote_script])
-
-
-def wait_for_bound_session(relay: RelayName, timeout_seconds: int) -> BoundSession:
-    import json
-
-    match relay:
-        case "s1":
-            cmd = ["journalctl", "--user", "-u", "uptermd", "-n", "10", "-f", "-o", "cat"]
-        case "gcp":
-            cmd = ["ssh", "-o", "BatchMode=yes", GCP_SSH_ALIAS, "journalctl -u uptermd -n 10 -f -o cat"]
+            cmd = ["ssh", "-o", "BatchMode=yes", GCP_SSH_ALIAS, f"exec {follow.format(scope='--system')}"]
 
     proc = subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, text=True)
     timer = threading.Timer(float(timeout_seconds), proc.terminate)
     timer.start()
     try:
         assert proc.stdout is not None
-        for line in proc.stdout:
-            if '"attempt to bind"' not in line:
-                continue
-            try:
-                record: object = json.loads(line)
-            except json.JSONDecodeError:
-                continue
-            if not isinstance(record, dict):
-                continue
-            tunnel_host = record.get("tunnel-host")
-            if isinstance(tunnel_host, str) and tunnel_host:
-                match relay:
-                    case "s1":
-                        return BoundSession(
-                            session_id=tunnel_host,
-                            ssh_user=f"{tunnel_host}:{S1_NODE_B64}",
-                            ssh_host="127.0.0.1",
-                            ssh_port=S1_SSH_PORT,
-                            known_host_line=s1_local_known_host_line(),
-                        )
-                    case "gcp":
-                        return BoundSession(
-                            session_id=tunnel_host,
-                            ssh_user=f"{tunnel_host}:{GCP_NODE_B64}",
-                            ssh_host=GCP_PUBLIC_HOST,
-                            ssh_port=GCP_SSH_PORT,
-                            known_host_line=GCP_KNOWN_HOST_LINE,
-                        )
+        session_id = find_bound_session_id(log_lines=proc.stdout, fingerprint=key_fingerprint(public_key=invite.public_key))
     finally:
         timer.cancel()
         proc.terminate()
@@ -200,7 +220,51 @@ def wait_for_bound_session(relay: RelayName, timeout_seconds: int) -> BoundSessi
             proc.wait(timeout=3)
         except subprocess.TimeoutExpired:
             proc.kill()
-    abort(f"Timed out after {timeout_seconds}s waiting for host to bind on {relay}.", 1)
+    if session_id is None:
+        abort(f"The host did not reach {invite.relay} within {timeout_seconds}s. Check that upterm_host.py is still running there, then retry.", 1)
+    match invite.relay:
+        case "s1":
+            return BoundSession(
+                session_id=session_id,
+                ssh_user=f"{session_id}:{S1_NODE_B64}",
+                ssh_host="127.0.0.1",
+                ssh_port=S1_SSH_PORT,
+                known_host_line=s1_local_known_host_line(),
+            )
+        case "gcp":
+            return BoundSession(
+                session_id=session_id,
+                ssh_user=f"{session_id}:{GCP_NODE_B64}",
+                ssh_host=GCP_PUBLIC_HOST,
+                ssh_port=GCP_SSH_PORT,
+                known_host_line=GCP_KNOWN_HOST_LINE,
+            )
+
+
+def admit_host(invite: HostInvite, wait_seconds: int) -> BoundSession:
+    require_relay_access(relay=invite.relay)
+    typer.echo(f"Letting this one-time key onto {invite.relay}: {invite.public_key}")
+    try:
+        authorize_on_relay(invite=invite)
+        typer.echo(f"Waiting up to {wait_seconds}s for the host to connect...")
+        return wait_for_bound_session(invite=invite, timeout_seconds=wait_seconds)
+    except BaseException:
+        revoke_on_relay(relay=invite.relay, public_key=invite.public_key)
+        typer.echo("Removed the one-time key again.", err=True)
+        raise
+
+
+def ssh_command(session: BoundSession, known_hosts: Path) -> list[str]:
+    return [
+        "ssh",
+        "-o",
+        f"UserKnownHostsFile={known_hosts}",
+        "-o",
+        "StrictHostKeyChecking=yes",
+        "-p",
+        str(session.ssh_port),
+        f"{session.ssh_user}@{session.ssh_host}",
+    ]
 
 
 def resolve_upterm_binary(work_dir: Path) -> Path:
@@ -237,61 +301,88 @@ def resolve_upterm_binary(work_dir: Path) -> Path:
     abort(f"Archive {asset_name} did not contain {binary_name}.", 1)
 
 
+@app.callback()
+def clean_up_when_stopped() -> None:
+    for signal_name in ("SIGHUP", "SIGTERM"):
+        if signal_name in signal.Signals.__members__:
+            signal.signal(signal.Signals[signal_name], exit_on_signal)
+
+
 @app.command()
 def decode(
-    qr_image: Annotated[Path, typer.Argument(help="Path to a QR screenshot containing the host's disposable SSH public key.")],
+    qr_image: Annotated[Path, typer.Argument(help="Image of the QR code that upterm_host.py shows.")],
 ) -> None:
-    pubkey = resolve_public_key_input(key_or_image=str(qr_image))
-    typer.echo(pubkey)
+    typer.echo(decode_qr_image(image_path=qr_image))
+
+
+@app.command("open")
+def open_session(
+    story_or_image: Annotated[str, typer.Argument(help="The host's one-time public key, the text of its QR code, or an image of it.")],
+    relay: Annotated[RelayName | None, typer.Option("--relay", "-r", help="Relay the host uses. Defaults to the one its text names, else s1.")] = None,
+    wait_seconds: Annotated[int, typer.Option("--wait-seconds", "-w", help="Seconds to wait for the host to connect.")] = 60,
+) -> None:
+    """Let the host in, print how to use its terminal, and leave it open until `close`."""
+    invite = read_invite(story_or_image=story_or_image, relay=relay)
+    session = admit_host(invite=invite, wait_seconds=wait_seconds)
+    known_hosts = GUEST_STATE_DIR.joinpath(f"known_hosts_{invite.relay}")
+    known_hosts.parent.mkdir(parents=True, exist_ok=True)
+    known_hosts.write_text(f"{session.known_host_line}\n", encoding="utf-8")
+    ssh = shlex.join(ssh_command(session=session, known_hosts=known_hosts))
+    typer.echo(f"""
+The shared terminal is open. Session: {session.session_id}
+
+Type in the shared terminal (the person there sees it). Commands are sent as keystrokes and the screen comes back:
+  (echo 'hostname'; sleep 2) | {ssh} -tt
+For longer work, run the same ssh with -tt and no pipe inside a tmux pane.
+
+Run a command outside the shared terminal and get clean output and its exit code:
+  {ssh} 'hostname'
+If that hangs, the person has to approve it: they press Enter, then ~a. Until then use the shared terminal.
+
+When the work is finished, close it:
+  {guest_command("close", invite.public_key, "-r", invite.relay)}""")
 
 
 @app.command()
-def revoke(
-    relay: Annotated[RelayName, typer.Option("--relay", "-r", help="Relay to reset to owner-only authorized_hosts.")] = "s1",
+def close(
+    story_or_image: Annotated[str | None, typer.Argument(help="The key, text or image given to `open`. Omit to remove every one-time key.")] = None,
+    relay: Annotated[RelayName | None, typer.Option("--relay", "-r", help="Relay to close. Defaults to the one the text names, else s1.")] = None,
 ) -> None:
-    revoke_on_relay(relay=relay)
-    console.print(f"[green]Revoked disposable keys on {relay} and closed relay exposure.[/green]")
+    """Remove a host's one-time key from the relay, which cuts off its session."""
+    if story_or_image is None:
+        closed_relay: RelayName = relay if relay is not None else "s1"
+        public_key = None
+    else:
+        invite = read_invite(story_or_image=story_or_image, relay=relay)
+        closed_relay = invite.relay
+        public_key = invite.public_key
+    require_relay_access(relay=closed_relay)
+    revoke_on_relay(relay=closed_relay, public_key=public_key)
+    typer.echo(f"Closed. {closed_relay} no longer accepts {'any one-time key' if public_key is None else 'that one-time key'}.")
 
 
 @app.command()
 def connect(
-    key_or_image: Annotated[str, typer.Argument(help="SSH public key string OR path to a QR screenshot image.")],
-    relay: Annotated[RelayName, typer.Option("--relay", "-r", help="Relay where the host is connecting: s1 or gcp.")] = "s1",
-    wait_seconds: Annotated[int, typer.Option("--wait-seconds", "-w", help="Seconds to wait for the host to bind its session.")] = 60,
-    exec_command: Annotated[str | None, typer.Option("--exec", "-x", help="Optional single command to execute instead of opening an interactive shell.")] = None,
-    no_connect: Annotated[bool, typer.Option("--no-connect", help="Authorize and print the bound session SSH command without connecting.")] = False,
-    keep_open: Annotated[bool, typer.Option("--keep-open", help="Do not revoke the disposable key or stop cf-tunnel@upterm on exit.")] = False,
+    story_or_image: Annotated[str, typer.Argument(help="The host's one-time public key, the text of its QR code, or an image of it.")],
+    relay: Annotated[RelayName | None, typer.Option("--relay", "-r", help="Relay the host uses. Defaults to the one its text names, else s1.")] = None,
+    wait_seconds: Annotated[int, typer.Option("--wait-seconds", "-w", help="Seconds to wait for the host to connect.")] = 60,
+    exec_command: Annotated[str | None, typer.Option("--exec", "-x", help="Run one command instead of opening the shared terminal.")] = None,
 ) -> None:
-    pubkey = resolve_public_key_input(key_or_image=key_or_image)
-    console.print(f"[cyan]Authorizing disposable key on {relay}:[/cyan] {pubkey}")
-    authorize_on_relay(relay=relay, pubkey=pubkey)
+    """Join the shared terminal from this one, and close it on exit."""
+    if exec_command is None and not sys.stdin.isatty():
+        abort("`connect` needs a terminal. Without one, use `open`.", 1)
+    invite = read_invite(story_or_image=story_or_image, relay=relay)
+    session = admit_host(invite=invite, wait_seconds=wait_seconds)
     try:
-        console.print(f"[cyan]Waiting up to {wait_seconds}s for host to connect to {relay}...[/cyan]")
-        session = wait_for_bound_session(relay=relay, timeout_seconds=wait_seconds)
-        console.print(f"[green]Bound session:[/green] {session.session_id}")
-        if no_connect:
-            typer.echo(f"ssh -p {session.ssh_port} {session.ssh_user}@{session.ssh_host}")
-            return
         with tempfile.TemporaryDirectory(prefix="upterm-guest-") as temp_dir_name:
-            kh_path = Path(temp_dir_name).joinpath("known_hosts")
-            kh_path.write_text(f"{session.known_host_line}\n", encoding="utf-8")
-            ssh_cmd = [
-                "ssh",
-                "-o",
-                f"UserKnownHostsFile={kh_path}",
-                "-p",
-                str(session.ssh_port),
-                f"{session.ssh_user}@{session.ssh_host}",
-            ]
-            if exec_command is not None:
-                ssh_cmd.extend(["--", exec_command])
-            result = subprocess.run(ssh_cmd, check=False)
-            if result.returncode != 0:
-                raise typer.Exit(code=result.returncode)
+            known_hosts = Path(temp_dir_name).joinpath("known_hosts")
+            known_hosts.write_text(f"{session.known_host_line}\n", encoding="utf-8")
+            ssh = ssh_command(session=session, known_hosts=known_hosts)
+            returncode = subprocess.run(ssh if exec_command is None else [*ssh, exec_command], check=False).returncode
     finally:
-        if not keep_open:
-            revoke_on_relay(relay=relay)
-            console.print(f"[yellow]Revoked disposable key on {relay} and stopped tunnel.[/yellow]")
+        revoke_on_relay(relay=invite.relay, public_key=invite.public_key)
+        typer.echo("Closed the session and removed the one-time key.", err=True)
+    raise typer.Exit(code=returncode)
 
 
 @app.command()
