@@ -1,1 +1,0 @@
-BASE_PATH_REFERENCE = "base.yml"
